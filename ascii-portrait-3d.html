@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Living ASCII Portrait 3D</title>
+<style>
+  :root { --fg: #e8e8e8; --dim: #8a8a8a; --panel: rgba(14,14,14,.82); --line: #2a2a2a; --accent: #7cf7c6; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: var(--fg);
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  canvas { display: block; touch-action: none; }
+  #panel { position: fixed; top: 12px; left: 12px; z-index: 5; width: 250px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px; backdrop-filter: blur(8px); }
+  #panel h1 { font-size: 12px; margin: 0 0 10px; letter-spacing: .08em; text-transform: uppercase; display: flex; justify-content: space-between; }
+  #panel h1 button { all: unset; cursor: pointer; color: var(--dim); }
+  #panel.collapsed .body { display: none; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 7px 0; }
+  .row span { color: var(--dim); }
+  .row input[type=range] { width: 130px; accent-color: var(--accent); }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }
+  button.b, label.b { cursor: pointer; background: #1a1a1a; color: var(--fg); border: 1px solid #333; border-radius: 6px;
+    padding: 6px 8px; font: inherit; text-align: center; }
+  button.b:hover, label.b:hover { border-color: var(--accent); }
+  button.b.on { border-color: var(--accent); color: var(--accent); }
+  button.rec.on { border-color: #ff4d5e; color: #ff4d5e; }
+  input[type=file] { display: none; }
+  #help { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); color: #555; pointer-events: none; text-align: center; }
+  #fps { position: fixed; top: 12px; right: 12px; color: #555; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>ASCII Portrait 3D <button id="toggle">–</button></h1>
+  <div class="body">
+    <div class="row"><span>Detail</span><input id="cols" type="range" min="60" max="420" value="200" /></div>
+    <div class="row"><span>3D depth</span><input id="depth" type="range" min="0" max="300" value="110" /></div>
+    <div class="row"><span>Contrast</span><input id="contrast" type="range" min="50" max="300" value="150" /></div>
+    <div class="row"><span>Brightness</span><input id="bright" type="range" min="-50" max="50" value="0" /></div>
+    <div class="row"><span>Mouse force</span><input id="force" type="range" min="0" max="200" value="100" /></div>
+    <div class="row"><span>Glow</span><input id="glow" type="range" min="0" max="200" value="60" /></div>
+    <div class="btns">
+      <label class="b">Upload photo<input id="file" type="file" accept="image/*" /></label>
+      <button class="b" id="cam">Webcam</button>
+      <button class="b" id="front">Front view</button>
+      <button class="b" id="angle">3D angle</button>
+      <button class="b" id="sway">Auto sway</button>
+      <button class="b" id="color">Color</button>
+      <button class="b" id="replay">Replay intro</button>
+      <button class="b rec" id="rec">● Record</button>
+    </div>
+  </div>
+</div>
+<div id="fps"></div>
+<div id="help">drag = rotate · scroll / pinch = zoom · right-drag = pan · drop an image anywhere</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+
+// ───────────────── Config ─────────────────
+const RAMP = " .,:;-=+*ox#%@";     // dark → bright
+const N = RAMP.length;
+const CHAR_ASPECT = 0.55;          // glyph width / height
+const WORLD_W = 10;                // portrait width in world units
+const REVEAL = 2.6;                // seconds for top→bottom intro
+
+const $ = id => document.getElementById(id);
+const ui = {
+  cols: $("cols"), depth: $("depth"), contrast: $("contrast"), bright: $("bright"),
+  force: $("force"), glow: $("glow"),
+};
+const state = { color: false, sway: false, source: null, isVideo: false, stream: null };
+
+// ───────────────── Renderer / scene ─────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(0, 0, 20);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 3;
+controls.maxDistance = 60;
+controls.zoomSpeed = 0.9;
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.6, 0.2, 0.35);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ───────────────── Glyph atlas (all characters in one texture) ─────────────────
+function makeAtlas() {
+  const cw = 64, chh = Math.round(cw / CHAR_ASPECT);
+  const c = document.createElement("canvas");
+  c.width = cw * N; c.height = chh;
+  const g = c.getContext("2d");
+  g.fillStyle = "#000"; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = "#fff";
+  g.font = `bold ${Math.round(chh * 0.82)}px ui-monospace, Menlo, Consolas, monospace`;
+  g.textAlign = "center"; g.textBaseline = "middle";
+  for (let i = 0; i < N; i++) g.fillText(RAMP[i], i * cw + cw / 2, chh / 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  return tex;
+}
+
+// ───────────────── Shaders: everything animates on the GPU ─────────────────
+const material = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uAtlas: { value: makeAtlas() },
+    uTime: { value: 0 },
+    uDepth: { value: 1.1 },
+    uMouse: { value: new THREE.Vector3(999, 999, 0) },
+    uRadius: { value: 1.3 },
+    uForce: { value: 1 },
+    uColorMode: { value: 0 },
+    uN: { value: N },
+  },
+  vertexShader: /* glsl */`
+    attribute vec3 aHome;
+    attribute float aBright;
+    attribute float aDelay;
+    attribute float aRand;
+    attribute vec3 aColor;
+    uniform float uTime, uDepth, uRadius, uForce, uN;
+    uniform vec3 uMouse;
+    varying vec2 vUv;
+    varying float vIdx, vAlpha, vHot;
+    varying vec3 vColor;
+
+    float hash(float n) { return fract(sin(n) * 43758.5453123); }
+
+    void main() {
+      float age = uTime - aDelay;
+      float reveal = smoothstep(0.0, 0.6, age);
+
+      // Relief: bright pixels come toward the camera
+      vec3 p = aHome;
+      p.z = (aBright - 0.5) * uDepth;
+
+      // Mouse: push away sideways and lift toward camera
+      vec2 d = aHome.xy - uMouse.xy;
+      float dist = length(d);
+      float f = 1.0 - smoothstep(0.0, uRadius, dist);
+      f *= f * uForce;
+      p.xy += normalize(d + 1e-5) * f * uRadius * 0.45;
+      p.z  += f * uRadius * 0.9;
+      // gentle ripple ring around the cursor
+      p.z  += sin(dist * 9.0 - uTime * 6.0) * 0.06 * f;
+
+      // Intro: characters drift in from in front of the portrait
+      p.z += (1.0 - reveal) * 3.0 * (0.5 + aRand);
+      p.y += (1.0 - reveal) * 0.4;
+
+      // Character choice: brightness → glyph, scrambled while revealing or under mouse
+      float base = floor(aBright * (uN - 1.0) + 0.5);
+      float scramble = step(age, 0.7) + step(0.04, f);
+      float rnd = 1.0 + floor(hash(aRand * 97.3 + floor(uTime * 16.0)) * (uN - 1.0));
+      vIdx = scramble > 0.0 ? rnd : base;
+
+      float flicker = 0.88 + 0.12 * hash(aRand * 13.1 + floor(uTime * 20.0));
+      vAlpha = (age < 0.0) ? 0.0 : reveal * flicker * (0.35 + 0.65 * aBright);
+      if (aBright < 0.03 && f < 0.04) vAlpha = 0.0;
+      vHot = f;
+      vColor = aColor;
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p + position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uAtlas;
+    uniform float uN, uColorMode;
+    varying vec2 vUv;
+    varying float vIdx, vAlpha, vHot;
+    varying vec3 vColor;
+    void main() {
+      vec2 uv = vec2((vIdx + vUv.x) / uN, vUv.y);
+      float a = texture2D(uAtlas, uv).r * vAlpha;
+      if (a < 0.01) discard;
+      vec3 col = mix(vec3(0.92), vColor * 1.25, uColorMode);
+      col = mix(col, vec3(0.49, 0.97, 0.78), clamp(vHot, 0.0, 1.0) * 0.6); // mint glow near cursor
+      gl_FragColor = vec4(col * a, a);
+    }`,
+});
+
+// ───────────────── Grid build + sampling ─────────────────
+let mesh = null, grid = null, startTime = performance.now();
+const sampler = document.createElement("canvas");
+const sctx = sampler.getContext("2d", { willReadFrequently: true });
+
+function srcSize(src) {
+  return src instanceof HTMLVideoElement ? [src.videoWidth, src.videoHeight] : [src.width, src.height];
+}
+
+function buildGrid() {
+  if (!state.source) return;
+  const [sw, sh] = srcSize(state.source);
+  if (!sw || !sh) return;
+  const cols = +ui.cols.value;
+  const rows = Math.max(1, Math.round(cols * (sh / sw) * CHAR_ASPECT));
+  const count = cols * rows;
+  const cw = WORLD_W / cols, ch = cw / CHAR_ASPECT;
+  const H = rows * ch;
+
+  const plane = new THREE.PlaneGeometry(cw, ch);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = plane.index;
+  geo.setAttribute("position", plane.attributes.position);
+  geo.setAttribute("uv", plane.attributes.uv);
+
+  const home = new Float32Array(count * 3);
+  const delay = new Float32Array(count);
+  const rand = new Float32Array(count);
+  for (let j = 0, k = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++, k++) {
+      home[k * 3]     = -WORLD_W / 2 + (i + 0.5) * cw;
+      home[k * 3 + 1] =  H / 2 - (j + 0.5) * ch;
+      const r = Math.random();
+      rand[k] = r;
+      delay[k] = (j / rows) * REVEAL * 0.8 + r * REVEAL * 0.25;
+    }
+  }
+  const bright = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+  const color = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+  bright.setUsage(THREE.DynamicDrawUsage);
+  color.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute("aHome", new THREE.InstancedBufferAttribute(home, 3));
+  geo.setAttribute("aDelay", new THREE.InstancedBufferAttribute(delay, 1));
+  geo.setAttribute("aRand", new THREE.InstancedBufferAttribute(rand, 1));
+  geo.setAttribute("aBright", bright);
+  geo.setAttribute("aColor", color);
+  geo.instanceCount = count;
+
+  if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); }
+  mesh = new THREE.Mesh(geo, material);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  sampler.width = cols; sampler.height = rows;
+  grid = { cols, rows, count, H, bright, color };
+  material.uniforms.uRadius.value = WORLD_W * 0.13;
+  sample();
+}
+
+function sample() {
+  if (!grid || !state.source) return;
+  const { cols, rows, count, bright, color } = grid;
+  sctx.save();
+  if (state.isVideo) { sctx.translate(cols, 0); sctx.scale(-1, 1); }   // mirror webcam
+  sctx.drawImage(state.source, 0, 0, cols, rows);
+  sctx.restore();
+  const d = sctx.getImageData(0, 0, cols, rows).data;
+  const contrast = ui.contrast.value / 100, offset = ui.bright.value / 100;
+  const b = bright.array, c = color.array;
+  for (let k = 0; k < count; k++) {
+    const r = d[k * 4] / 255, g = d[k * 4 + 1] / 255, bl = d[k * 4 + 2] / 255;
+    let v = 0.299 * r + 0.587 * g + 0.114 * bl;
+    v = (v - 0.5) * contrast + 0.5 + offset;
+    b[k] = v < 0 ? 0 : v > 1 ? 1 : v;
+    c[k * 3] = r; c[k * 3 + 1] = g; c[k * 3 + 2] = bl;
+  }
+  bright.needsUpdate = true;
+  color.needsUpdate = true;
+}
+
+// ───────────────── Camera moves ─────────────────
+let camTween = null;
+function fitDistance() {
+  const H = grid ? grid.H : WORLD_W;
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const dH = (H / 2) / Math.tan(vFov / 2);
+  const dW = (WORLD_W / 2) / (Math.tan(vFov / 2) * camera.aspect);
+  return Math.max(dH, dW) * 1.12;
+}
+function flyTo(yawDeg, pitchDeg, distMul = 1) {
+  const dist = fitDistance() * distMul;
+  const yaw = THREE.MathUtils.degToRad(yawDeg), pitch = THREE.MathUtils.degToRad(pitchDeg);
+  const to = new THREE.Vector3(
+    dist * Math.sin(yaw) * Math.cos(pitch),
+    dist * Math.sin(pitch),
+    dist * Math.cos(yaw) * Math.cos(pitch)
+  );
+  camTween = { from: camera.position.clone(), to, fromT: controls.target.clone(), t: 0 };
+}
+const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+// ───────────────── Pointer → world position on the portrait plane ─────────────────
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const plane0 = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const hit = new THREE.Vector3();
+function setPointer(x, y) {
+  ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  if (ray.ray.intersectPlane(plane0, hit)) material.uniforms.uMouse.value.copy(hit);
+}
+renderer.domElement.addEventListener("pointermove", e => setPointer(e.clientX, e.clientY));
+renderer.domElement.addEventListener("pointerleave", () => material.uniforms.uMouse.value.set(999, 999, 0));
+
+// ───────────────── Sources ─────────────────
+function placeholder() {
+  const c = document.createElement("canvas");
+  c.width = 600; c.height = 760;
+  const g = c.getContext("2d");
+  const grd = g.createRadialGradient(300, 330, 20, 300, 360, 300);
+  grd.addColorStop(0, "#fff"); grd.addColorStop(0.55, "#777"); grd.addColorStop(1, "#000");
+  g.fillStyle = grd; g.fillRect(0, 0, 600, 760);
+  g.fillStyle = "#000"; g.font = "bold 92px sans-serif"; g.textAlign = "center";
+  g.fillText("UPLOAD", 300, 340); g.fillText("A SELFIE", 300, 440);
+  return c;
+}
+function setSource(src, isVideo = false) {
+  state.source = src; state.isVideo = isVideo;
+  buildGrid();
+  replay();
+  flyTo(0, 0);
+}
+function stopCam() {
+  if (state.stream) { state.stream.getTracks().forEach(t => t.stop()); state.stream = null; }
+  $("cam").classList.remove("on");
+}
+function loadFile(file) {
+  if (!file || !file.type.startsWith("image/")) return;
+  stopCam();
+  const im = new Image();
+  im.onload = () => setSource(im);
+  im.src = URL.createObjectURL(file);
+}
+async function toggleCam() {
+  if (state.stream) { stopCam(); setSource(placeholder()); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    const v = document.createElement("video");
+    v.srcObject = stream; v.muted = true; v.playsInline = true;
+    await v.play();
+    state.stream = stream;
+    $("cam").classList.add("on");
+    setSource(v, true);
+  } catch (err) { alert("Webcam not available: " + err.message); }
+}
+function replay() { startTime = performance.now(); }
+
+// ───────────────── Recording (exports a .webm you can post) ─────────────────
+let recorder = null, chunks = [];
+function toggleRec() {
+  if (recorder) { recorder.stop(); return; }
+  const stream = renderer.domElement.captureStream(60);
+  const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find(m => MediaRecorder.isTypeSupported(m));
+  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 });
+  chunks = [];
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+    a.download = "ascii-portrait.webm";
+    a.click();
+    recorder = null;
+    $("rec").classList.remove("on"); $("rec").textContent = "● Record";
+  };
+  recorder.start();
+  $("rec").classList.add("on"); $("rec").textContent = "■ Stop";
+}
+
+// ───────────────── UI wiring ─────────────────
+$("file").onchange = e => loadFile(e.target.files[0]);
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
+$("cam").onclick = toggleCam;
+$("front").onclick = () => { state.sway = false; $("sway").classList.remove("on"); flyTo(0, 0); };
+$("angle").onclick = () => { state.sway = false; $("sway").classList.remove("on"); flyTo(-32, 14, 0.9); };
+$("sway").onclick = () => { state.sway = !state.sway; $("sway").classList.toggle("on", state.sway); };
+$("color").onclick = () => {
+  state.color = !state.color; $("color").classList.toggle("on", state.color);
+  material.uniforms.uColorMode.value = state.color ? 1 : 0;
+};
+$("replay").onclick = replay;
+$("rec").onclick = toggleRec;
+$("toggle").onclick = () => {
+  $("panel").classList.toggle("collapsed");
+  $("toggle").textContent = $("panel").classList.contains("collapsed") ? "+" : "–";
+};
+ui.cols.oninput = () => buildGrid();
+ui.contrast.oninput = ui.bright.oninput = () => sample();
+ui.depth.oninput = () => (material.uniforms.uDepth.value = ui.depth.value / 100);
+ui.force.oninput = () => (material.uniforms.uForce.value = ui.force.value / 100);
+ui.glow.oninput = () => (bloom.strength = ui.glow.value / 100);
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+// ───────────────── Loop ─────────────────
+let last = performance.now(), frames = 0, fpsT = 0;
+function loop(now) {
+  const dt = (now - last) / 1000; last = now;
+  material.uniforms.uTime.value = (now - startTime) / 1000;
+
+  if (state.isVideo) sample();
+
+  if (camTween) {
+    camTween.t = Math.min(1, camTween.t + dt / 1.4);
+    const k = ease(camTween.t);
+    camera.position.lerpVectors(camTween.from, camTween.to, k);
+    controls.target.lerpVectors(camTween.fromT, new THREE.Vector3(), k);
+    if (camTween.t >= 1) camTween = null;
+  } else if (state.sway) {
+    const t = now / 1000, dist = camera.position.length();
+    const yaw = Math.sin(t * 0.35) * 0.55, pitch = Math.sin(t * 0.23) * 0.18;
+    const target = new THREE.Vector3(dist * Math.sin(yaw) * Math.cos(pitch), dist * Math.sin(pitch), dist * Math.cos(yaw) * Math.cos(pitch));
+    camera.position.lerp(target, 0.03);
+  }
+  controls.update();
+
+  if (bloom.strength > 0.001) composer.render(); else renderer.render(scene, camera);
+
+  frames++; fpsT += dt;
+  if (fpsT > 0.5) {
+    $("fps").textContent = `${Math.round(frames / fpsT)} fps · ${grid ? grid.count.toLocaleString() : 0} chars`;
+    frames = 0; fpsT = 0;
+  }
+  requestAnimationFrame(loop);
+}
+
+setSource(placeholder());
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
